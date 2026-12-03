@@ -175,8 +175,4 @@ nhac_server.py   máy chủ chạy trên máy tính
 nhac_pc.ino      chương trình cho ESP32
 README.md
 .gitignore
-Lưu ý
-Không đưa khóa Groq lên GitHub. File groq_key.txt đã nằm trong .gitignore. Nếu từng lỡ đưa lên, hãy xóa khóa cũ trên Groq và tạo khóa mới.
-Dự án dùng cho mục đích cá nhân, trong mạng WiFi nhà bạn. Hãy tuân thủ điều khoản sử dụng của YouTube và các dịch vụ bạn gọi.
-Giọng nói được gửi lên Groq để nhận dạng và trả lời, nên cần có kết nối Internet.
-Phần trăm pin chỉ là ước lượng từ điện áp.
+
