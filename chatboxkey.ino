@@ -12,6 +12,8 @@
 #include <WiFi.h>
 #include <WiFiUdp.h>
 #include "driver/i2s.h"
+#include "driver/gpio.h"
+#include "esp_sleep.h"
 #include "AudioFileSourceBuffer.h"
 #include "AudioFileSourceICYStream.h"
 #include "AudioGeneratorMP3.h"
@@ -20,7 +22,7 @@
 // ====== SỬA CÁC DÒNG NÀY ======
 const char* WIFI_SSID = "...";   // WiFi 2.4 GHz
 const char* WIFI_PASS = "truong123";
-const char* PC_HOST = "192.168.1.9";          // địa chỉ IP máy tính in ra khi chạy nhac_server.py
+const char* PC_HOST = "192.168.43.229";           // địa chỉ IP máy tính in ra khi chạy nhac_server.py
 const int PC_PORT = 8000;
 // ==============================
 
@@ -29,19 +31,25 @@ const int PIN_BCLK = 26, PIN_LRC = 27, PIN_DIN = 4;
 const int PIN_MIC_SCK = 32, PIN_MIC_WS = 25, PIN_MIC_SD = 33;  // mic INMP441 (L/R nối 3,3 V = kênh phải)
 const int PIN_TALK = 13, PIN_VOL_UP = 16, PIN_VOL_DOWN = 17;
 
-// Đo pin bằng INA219 (I2C: SDA = GPIO21, SCL = GPIO22; chân VCC nối 3V3)
+// Đo pin bằng INA219 (I2C: SDA = GPIO19, SCL = GPIO14; chân VCC nối 3V3).
+// Không dùng GPIO21/22 vì màn hình đã dùng làm DC và RST.
 const int PIN_SDA = 19, PIN_SCL = 14;
 const uint8_t INA_ADDR = 0x40;
 const float SHUNT_OHM = 0.1f;   // điện trở R100 trên mạch INA219
 const float BAT_RINT = 0.12f;   // điện trở trong ước tính của pin + mạch bảo vệ + dây: dùng để bù phần điện áp bị tụt khi loa kêu
 const int PIN_CHG = -1;         // tùy chọn: chân (34..39) nối qua cầu chia áp với 5 V USB của TP4056 để hiện biểu tượng đang sạc; -1 = không dùng
 
+// Tiết kiệm điện: sau ECO_AFTER_MS không ai dùng thì hạ CPU xuống 80 MHz và bật ngủ Wi-Fi (modem-sleep);
+// sau SLEEP_AFTER_MS thì tắt Wi-Fi và mic rồi light-sleep (đánh thức bằng bất kỳ nút nào, mất vài giây để nối lại Wi-Fi).
+const uint32_t ECO_AFTER_MS = 15000;
+const uint32_t SLEEP_AFTER_MS = 120000;
+
 // Ghi âm giọng nói (giữ nút TALK để nói)
 const int MIC_RATE = 16000;
 const int MIC_SHIFT = 16;            // 16 = mức chuẩn, không bị cắt méo. Mic nhỏ tiếng thì giảm (15). Server tự khuếch đại thêm
 const int MIC_SETTLE_MS = 250;       // bỏ đoạn đầu khi mới ghi
 const int MIN_RECORD_MS = 600;
-const int MIC_MIN_PEAK = 150;
+const int MIC_MIN_PEAK = 800;         // dưới mức này coi là im lặng (đo thật: im lặng đỉnh 286 và 473; giọng nói đỉnh 2130 đến 4919)
 const int BLOCK_BYTES = 8192;        // mỗi khối 8 KB, mỗi mẫu 1 byte (nén u-law)
 const int MAX_BLOCKS = 24;           // tối đa ~12 giây
 const uint32_t HOLD_MS = 450;        // đang nghe nhạc: giữ nút TALK quá thời gian này mới là "nói", bấm nhanh là tạm dừng/phát tiếp
@@ -126,6 +134,69 @@ bool appReady = false;
 
 float volGain() { return 0.8f * volLevel * volLevel / 100.0f; }
 
+// ---------- Bộ đo âm thanh đặt ngay trước MAX98357A ----------
+// Đo mẫu PCM do bộ giải mã MP3 tạo ra (trước gain phần mềm) và mẫu sau khi nhân gain (đúng thứ được đẩy vào MAX98357A qua I2S).
+// Kết quả gửi lên trang Thông số của máy tính cùng lần hỏi /poll.
+const int AMP_BUCKETS = 24, AMP_BUCKET_MS = 40;  // đường bao 24 ô x 40 ms = khoảng 1 giây gần nhất
+struct AmpMeter {
+  uint32_t n = 0, lastMs = 0;
+  uint64_t sqPre = 0, sqPost = 0;
+  int pkPre = 0, pkPost = 0;
+  uint32_t stamp[AMP_BUCKETS] = {0};
+  int bPre[AMP_BUCKETS] = {0}, bPost[AMP_BUCKETS] = {0};
+};
+AmpMeter amp;
+
+class MeterI2S : public AudioOutputI2S {
+ public:
+  MeterI2S(int port) : AudioOutputI2S(port) {}
+  bool ConsumeSample(int16_t sample[2]) override {
+    int pre = abs((int)sample[0]);
+    int post = (int)(pre * volGain());  // gain phần mềm: cùng công thức với out->SetGain
+    if (post > 32767) post = 32767;
+    uint32_t nowMs = millis(), b = nowMs / AMP_BUCKET_MS;
+    int k = b % AMP_BUCKETS;
+    if (amp.stamp[k] != b) { amp.stamp[k] = b; amp.bPre[k] = 0; amp.bPost[k] = 0; }
+    if (pre > amp.bPre[k]) amp.bPre[k] = pre;
+    if (post > amp.bPost[k]) amp.bPost[k] = post;
+    if (pre > amp.pkPre) amp.pkPre = pre;
+    if (post > amp.pkPost) amp.pkPost = post;
+    amp.sqPre += (uint64_t)pre * pre;
+    amp.sqPost += (uint64_t)post * post;
+    amp.n++;
+    amp.lastMs = nowMs;
+    return AudioOutputI2S::ConsumeSample(sample);
+  }
+};
+
+// ---------- Xử lý tín hiệu nút bấm (tác vụ riêng, đọc 1 000 lần/giây) ----------
+// Nút kéo lên bằng điện trở trong, nhấn = mức thấp. Mỗi nút đi qua: đọc thô -> lọc chống dội (phải ổn định 15 ms mới chấp nhận)
+// -> đo thời gian giữ -> ghi sự kiện. Đếm cả số lần "nảy" (cạnh thừa trong lúc chưa ổn định) và xung nhiễu ngắn bị bỏ.
+// Việc phân loại bấm nhanh / giữ lâu (HOLD_MS) và khóa 250 ms chống bấm trùng làm ở handleButtons().
+struct BtnEvt { uint8_t id; uint16_t dur; uint8_t bounce; uint32_t endMs; };
+const int BTN_Q = 16;
+BtnEvt btnQ[BTN_Q];
+volatile uint8_t btnQw = 0, btnQr = 0;
+volatile uint8_t btnMask = 0;                           // bit 0 = TALK, 1 = VOL+, 2 = VOL-: đang giữ (sau lọc chống dội)
+volatile uint32_t btnCount[3] = {0, 0, 0}, btnGlitch = 0, btnBounce = 0;
+const uint8_t BTN_DEBOUNCE_MS = 15;
+
+// ---- Đo năng lượng theo trạng thái (xem phần "Đo năng lượng" gần batteryInit) ----
+enum PwrState { PW_IDLE, PW_REC, PW_TX, PW_WAIT, PW_SPEAK, PW_PLAY, PW_ECO, PW_SLEEP, PW_COUNT };
+struct PwrAcc {
+  uint32_t n;      // số mẫu
+  int64_t sumRs;   // tổng giá trị thanh ghi shunt (1 bit = 10 uV = 0,1 mA với shunt 0,1 ohm)
+  int64_t sumBus;  // tổng giá trị thanh ghi bus đã dịch 3 bit (1 bit = 4 mV)
+  int16_t maxRs;
+};
+PwrAcc pwrAcc[PW_COUNT];
+volatile uint8_t pwrForce = 255;  // 255 = tự suy ra từ cờ phát nhạc; còn lại = trạng thái do code đặt (ghi âm, gửi, chờ)
+portMUX_TYPE pwrMux = portMUX_INITIALIZER_UNLOCKED;
+bool ecoOn = false;               // đang ở chế độ tiết kiệm (CPU 80 MHz, Wi-Fi modem-sleep)
+volatile bool pwrSleeping = false; // đang light-sleep: task đo năng lượng tạm nghỉ, vòng ngủ tự lấy mẫu
+uint32_t lastActive = 0;          // lần cuối có người dùng / đang bận (để tính giờ vào chế độ tiết kiệm)
+SemaphoreHandle_t i2cMx = NULL;   // khoá bus I2C: vừa đo pin (loop) vừa lấy mẫu năng lượng (task riêng)
+
 // ==== UI BEGIN ====
 // Bộ đệm vẽ nhỏ (sprite) cho các phần chuyển động của khuôn mặt: vẽ xong mới đẩy lên màn hình nên không bị nháy
 TFT_eSprite spEyeL = TFT_eSprite(&tft);
@@ -155,6 +226,7 @@ int wifiBarsNow = 0;       // 0..4, cập nhật từ vòng lặp chính
 bool inaOk = false;        // tìm thấy INA219
 int batPct = -1;           // phần trăm pin hiện trên màn hình (-1 = chưa có số liệu)
 bool batCharging = false;  // đang sạc (chỉ biết nếu dùng PIN_CHG)
+float telV = 0, telmA = 0;  // điện áp pin (đã bù) và dòng mới nhất, gửi lên trang Thông số của máy tính
 String wifiLabel = "";     // tên WiFi đang nối
 float discAngle = 0, discPrevAngle = 0;
 bool discDrawn = false;
@@ -872,6 +944,8 @@ void showAnswer(const String& pages, Face f) {
 }
 
 void applyCommand(JsonObjectConst c) {
+  ecoExit();
+  lastActive = millis();
   String action = String((const char*)(c["action"] | ""));
   String heard = String((const char*)(c["heard"] | ""));
   Serial.println("Lenh: " + action + " | " + heard);
@@ -936,11 +1010,115 @@ void applyCommand(JsonObjectConst c) {
 }
 
 // Hỏi máy tính xem có lệnh mới không
+void buttonTask(void*) {
+  const int pins[3] = {PIN_TALK, PIN_VOL_UP, PIN_VOL_DOWN};
+  bool stable[3] = {false, false, false}, lastRaw[3] = {false, false, false};
+  uint8_t same[3] = {0, 0, 0}, edges[3] = {0, 0, 0}, bounceDown[3] = {0, 0, 0};
+  uint32_t tDown[3] = {0, 0, 0};
+  for (;;) {
+    for (int i = 0; i < 3; i++) {
+      bool raw = digitalRead(pins[i]) == LOW;
+      if (raw != lastRaw[i]) {  // một cạnh của tín hiệu thô
+        lastRaw[i] = raw;
+        same[i] = 0;
+        if (edges[i] < 250) edges[i]++;
+      } else if (same[i] < 250) {
+        same[i]++;
+      }
+      if (same[i] >= BTN_DEBOUNCE_MS) {  // tín hiệu đứng yên đủ 15 ms
+        if (raw != stable[i]) {          // và khác mức đã chấp nhận: đây là một lần nhấn hoặc nhả thật
+          uint8_t bn = edges[i] > 0 ? edges[i] - 1 : 0;  // cạnh thừa = số lần nảy
+          btnBounce += bn;
+          stable[i] = raw;
+          if (raw) {
+            tDown[i] = millis() - BTN_DEBOUNCE_MS;
+            bounceDown[i] = bn;
+            btnCount[i]++;
+            btnMask |= (1 << i);
+          } else {
+            btnMask &= ~(1 << i);
+            uint32_t d = millis() - BTN_DEBOUNCE_MS - tDown[i];
+            BtnEvt& e = btnQ[btnQw % BTN_Q];
+            e.id = i;
+            e.dur = d > 65000 ? 65000 : d;
+            e.bounce = bounceDown[i] + bn;
+            e.endMs = millis();
+            btnQw++;
+          }
+        } else if (edges[i] > 0) {
+          btnGlitch++;  // xung ngắn rồi quay lại mức cũ: nhiễu, đã bị bộ lọc bỏ
+        }
+        edges[i] = 0;
+      }
+    }
+    vTaskDelay(1);
+  }
+}
+
+// Đường bao âm thanh 24 ô, thang dB (0 = -60 dBFS, z = 0 dBFS), mỗi ô một ký tự 0-9 a-z
+char ampLevelChar(int p) {
+  if (p <= 0) return '0';
+  float l = (20.0f * log10f(p / 32768.0f) + 60.0f) / 60.0f;
+  int v = (int)(constrain(l, 0.0f, 1.0f) * 35.0f);
+  return v < 10 ? '0' + v : 'a' + v - 10;
+}
+
+// Phần số đo âm thanh trước/sau gain phần mềm (chỉ có khi đang phát tiếng)
+String ampQuery() {
+  if (amp.n == 0 || millis() - amp.lastMs > 1500) {
+    amp.n = 0; amp.sqPre = 0; amp.sqPost = 0; amp.pkPre = 0; amp.pkPost = 0;
+    return "";
+  }
+  char ePre[AMP_BUCKETS + 1], ePost[AMP_BUCKETS + 1], b[120];
+  uint32_t nowB = millis() / AMP_BUCKET_MS;
+  for (int j = 0; j < AMP_BUCKETS; j++) {
+    uint32_t bk = nowB - (AMP_BUCKETS - 1) + j;
+    int k = bk % AMP_BUCKETS;
+    ePre[j] = ampLevelChar(amp.stamp[k] == bk ? amp.bPre[k] : 0);
+    ePost[j] = ampLevelChar(amp.stamp[k] == bk ? amp.bPost[k] : 0);
+  }
+  ePre[AMP_BUCKETS] = 0;
+  ePost[AMP_BUCKETS] = 0;
+  snprintf(b, sizeof(b), "&pp=%d&pr=%d&qp=%d&qr=%d&ae=", amp.pkPre, (int)sqrt((double)amp.sqPre / amp.n), amp.pkPost, (int)sqrt((double)amp.sqPost / amp.n));
+  String q = String(b) + ePre + "&ao=" + ePost;
+  amp.n = 0; amp.sqPre = 0; amp.sqPost = 0; amp.pkPre = 0; amp.pkPost = 0;  // cửa sổ đo mới cho lần gửi sau
+  return q;
+}
+
+// Sự kiện nút chưa báo: "nút,thời gian giữ ms,số lần nảy,tuổi ms" nối bằng dấu _ (tối đa 6 sự kiện mỗi lần)
+String buttonQuery() {
+  char b[60];
+  snprintf(b, sizeof(b), "&bt=%d&bc=%u,%u,%u&bg=%u&bb=%u", (int)btnMask, (unsigned)btnCount[0], (unsigned)btnCount[1], (unsigned)btnCount[2],
+           (unsigned)btnGlitch, (unsigned)btnBounce);
+  String q = String(b);
+  if ((uint8_t)(btnQw - btnQr) > BTN_Q) btnQr = btnQw - BTN_Q;  // đầy: bỏ sự kiện cũ nhất
+  String ev = "";
+  for (int c = 0; c < 6 && btnQr != btnQw; c++, btnQr++) {
+    BtnEvt e = btnQ[btnQr % BTN_Q];
+    char t[40];
+    snprintf(t, sizeof(t), "%s%d,%u,%u,%lu", ev.length() ? "_" : "", e.id, e.dur, e.bounce, (unsigned long)(millis() - e.endMs));
+    ev += t;
+  }
+  if (ev.length()) q += "&be=" + ev;
+  return q;
+}
+
+// Số đo gắn vào mỗi lần hỏi /poll để trang Thông số trên máy tính hiển thị trực tiếp
+String telemetryQuery() {
+  static const char* NAME[PW_COUNT] = {"IDLE", "REC", "TX", "WAIT", "SPEAK", "PLAY", "ECO", "SLEEP"};
+  char b[200];
+  int n = 0;
+  if (inaOk && telV > 0) n += snprintf(b + n, sizeof(b) - n, "&v=%.2f&i=%.1f&p=%d&c=%d", telV, telmA, batPct, batCharging ? 1 : 0);
+  n += snprintf(b + n, sizeof(b) - n, "&r=%d&st=%s&h=%u&vol=%d&up=%lu&cpu=%d", WiFi.RSSI(), NAME[curPwrState()], (unsigned)ESP.getFreeHeap(), volLevel,
+                (unsigned long)(millis() / 1000), (int)getCpuFrequencyMhz());
+  return String(b) + buttonQuery() + ampQuery();
+}
+
 void pollPC() {
   HTTPClient http;
   http.setConnectTimeout(1500);
   http.setTimeout(2500);
-  String url = "http://" + pcHost + ":" + String(pcPort) + "/poll?since=" + String(lastSeq);
+  String url = "http://" + pcHost + ":" + String(pcPort) + "/poll?since=" + String(lastSeq) + telemetryQuery();
   if (!http.begin(url)) return;
   int code = http.GET();
   static int pollFails = 0;
@@ -1091,6 +1269,131 @@ void drawThinking(int dots) {
 }
 
 // Ghi âm trong lúc còn giữ nút TALK. Trả về true nếu đủ dài.
+// ---------- Phân tích phổ (FFT 256 điểm) ngay trên ESP32 ----------
+// Cửa sổ Hann 256 mẫu ở 16 kHz: mỗi bin rộng 62,5 Hz. Dùng để (1) vẽ 16 thanh phổ khi đang nghe và (2) tính tỉ lệ năng lượng
+// trong dải tiếng nói 100-3400 Hz so với toàn dải: nếu rất thấp thì đó là tiếng ù, gió hoặc tiếng rít chứ không phải giọng nói.
+const int FFT_N = 256;
+const int SPEC_BANDS = 16;
+const float SPEC_MIN_RATIO = 0.55f;  // dưới mức này thì bỏ, không gửi lên máy tính (đo thật: im lặng 0,37; giọng nói 0,91 đến 0,98; giọng nhỏ nhất 0,70)
+const int MIC_CLIP_PEAK = 32000;     // biên độ chạm trần 16 bit: thổi vào mic hoặc quá to, bản thu bị méo nên bỏ
+float fftRe[FFT_N], fftIm[FFT_N], fftWin[FFT_N], fftCos[FFT_N / 2], fftSin[FFT_N / 2], fftSum[FFT_N / 2];
+int16_t fftBuf[FFT_N];
+int fftFill = 0, fftWindows = 0;
+float barLvl[SPEC_BANDS];
+const uint8_t BAND_EDGE[SPEC_BANDS + 1] = {1, 2, 3, 4, 5, 6, 8, 10, 13, 17, 22, 29, 38, 50, 70, 95, 128};  // chỉ số bin của 16 thanh
+float specRatio = 0, specPeakHz = 0, specCentroidHz = 0;
+int specBandPct[SPEC_BANDS];  // mức 16 dải của cả lần nói (0..100), báo lên trang Thông số
+bool specValid = false;
+
+void specReset() {
+  static bool inited = false;
+  if (!inited) {
+    inited = true;
+    for (int i = 0; i < FFT_N; i++) fftWin[i] = 0.5f - 0.5f * cosf(2.0f * PI * i / (FFT_N - 1));
+    for (int i = 0; i < FFT_N / 2; i++) {
+      fftCos[i] = cosf(-2.0f * PI * i / FFT_N);
+      fftSin[i] = sinf(-2.0f * PI * i / FFT_N);
+    }
+  }
+  memset(fftSum, 0, sizeof(fftSum));
+  memset(barLvl, 0, sizeof(barLvl));
+  fftFill = 0;
+  fftWindows = 0;
+  specValid = false;
+}
+
+// FFT cơ số 2 tại chỗ (thuật toán Cooley-Tukey, rút gọn theo thời gian)
+void fft256() {
+  for (int i = 1, j = 0; i < FFT_N; i++) {  // đảo thứ tự bit
+    int bit = FFT_N >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) {
+      float t = fftRe[i]; fftRe[i] = fftRe[j]; fftRe[j] = t;
+      t = fftIm[i]; fftIm[i] = fftIm[j]; fftIm[j] = t;
+    }
+  }
+  for (int len = 2; len <= FFT_N; len <<= 1) {
+    int half = len >> 1, step = FFT_N / len;
+    for (int i = 0; i < FFT_N; i += len) {
+      for (int k = 0; k < half; k++) {
+        float wr = fftCos[k * step], wi = fftSin[k * step];
+        int a = i + k, b = a + half;
+        float tr = fftRe[b] * wr - fftIm[b] * wi, ti = fftRe[b] * wi + fftIm[b] * wr;
+        fftRe[b] = fftRe[a] - tr;
+        fftIm[b] = fftIm[a] - ti;
+        fftRe[a] += tr;
+        fftIm[a] += ti;
+      }
+    }
+  }
+}
+
+void specProcess() {
+  for (int i = 0; i < FFT_N; i++) {
+    fftRe[i] = fftBuf[i] * fftWin[i];
+    fftIm[i] = 0;
+  }
+  fft256();
+  float p[FFT_N / 2];
+  p[0] = 0;
+  for (int k = 1; k < FFT_N / 2; k++) {
+    p[k] = fftRe[k] * fftRe[k] + fftIm[k] * fftIm[k];
+    fftSum[k] += p[k];
+  }
+  for (int b = 0; b < SPEC_BANDS; b++) {  // mức từng thanh: công suất trung bình mỗi bin, đổi ra dB, 40 dB = 0, 100 dB = đầy
+    float sum = 0;
+    int lo = BAND_EDGE[b], hi = BAND_EDGE[b + 1];
+    for (int k = lo; k < hi; k++) sum += p[k];
+    float db = 10.0f * log10f(sum / (hi - lo) + 1.0f);
+    float v = constrain((db - 40.0f) / 60.0f, 0.0f, 1.0f);
+    barLvl[b] = v > barLvl[b] ? v : barLvl[b] * 0.85f;
+  }
+  fftWindows++;
+}
+
+void specPush(int16_t sample) {
+  fftBuf[fftFill++] = sample;
+  if (fftFill == FFT_N) {
+    specProcess();
+    fftFill = 0;
+  }
+}
+
+void specFinish() {
+  float total = 0, speech = 0, centroid = 0, best = 0;
+  int bestBin = 1;
+  for (int k = 1; k < FFT_N / 2; k++) {
+    float v = fftSum[k];
+    total += v;
+    centroid += v * k;
+    if (k >= 2 && k <= 54) speech += v;  // bin 2..54 = 125..3375 Hz
+    if (v > best) { best = v; bestBin = k; }
+  }
+  specValid = fftWindows >= 8 && total > 0;
+  specRatio = specValid ? speech / total : 0;
+  specPeakHz = bestBin * 62.5f;
+  specCentroidHz = total > 0 ? centroid / total * 62.5f : 0;
+  for (int b = 0; b < SPEC_BANDS; b++) {  // trung bình công suất mỗi dải qua mọi cửa sổ, đổi ra dB giống thanh trên màn hình
+    float sum = 0;
+    int lo = BAND_EDGE[b], hi = BAND_EDGE[b + 1];
+    for (int k = lo; k < hi; k++) sum += fftSum[k];
+    float db = 10.0f * log10f(sum / (hi - lo) / (fftWindows > 0 ? fftWindows : 1) + 1.0f);
+    specBandPct[b] = (int)(constrain((db - 40.0f) / 60.0f, 0.0f, 1.0f) * 100.0f);
+  }
+  Serial.printf("Pho (FFT %d diem, %d cua so): ti le tieng noi=%.2f, dinh=%.0f Hz, trong tam=%.0f Hz\n", FFT_N, fftWindows, specRatio, specPeakHz, specCentroidHz);
+}
+
+// Vẽ 16 thanh phổ ở dải trống dưới khuôn mặt (y 228..256); thanh trong dải tiếng nói màu trắng, ngoài dải màu vàng
+void drawSpectrum() {
+  for (int b = 0; b < SPEC_BANDS; b++) {
+    int x = 8 + b * 14, h = (int)(barLvl[b] * 28);
+    bool speech = BAND_EDGE[b] >= 2 && BAND_EDGE[b] < 55;
+    tft.fillRect(x, 228, 11, 28 - h, COL_BLUE);
+    if (h > 0) tft.fillRect(x, 256 - h, 11, h, speech ? COL_WHITE : COL_YELLOW);
+  }
+}
+
 bool recordWhileHeld(Rec& r, int& peakOut) {
   static int16_t buf[128];
   peakOut = 0;
@@ -1100,6 +1403,7 @@ bool recordWhileHeld(Rec& r, int& peakOut) {
   bool full = false;
 
   micFlush(100);
+  specReset();
   while (digitalRead(PIN_TALK) == LOW && !full) {
     int n = readMono(buf);
     for (int i = 0; i < n; i++) {
@@ -1107,6 +1411,7 @@ bool recordWhileHeld(Rec& r, int& peakOut) {
         skip--;
         continue;
       }
+      specPush(buf[i]);
       int a = abs((int)buf[i]);
       if (a > winPeak) winPeak = a;
       if (a > peakOut) peakOut = a;
@@ -1117,6 +1422,7 @@ bool recordWhileHeld(Rec& r, int& peakOut) {
     }
     if (millis() - lastUi > 100) {
       drawLevel(winPeak);
+      drawSpectrum();
       winPeak = 0;
       lastUi = millis();
     }
@@ -1125,6 +1431,7 @@ bool recordWhileHeld(Rec& r, int& peakOut) {
       animateFace(millis() / 1000.0f);
     }
   }
+  specFinish();
   return r.bytes >= (size_t)MIC_RATE * MIN_RECORD_MS / 1000;
 }
 
@@ -1191,8 +1498,9 @@ int postVoiceOnce(Rec& r, JsonDocument& doc, String& err) {
     return -1;
   }
   c.setNoDelay(true);
-  c.printf("POST /voice HTTP/1.0\r\nHost: %s\r\nX-Audio: ulaw16k\r\nContent-Type: application/octet-stream\r\nContent-Length: %u\r\nConnection: close\r\n\r\n",
-           pcHost.c_str(), (unsigned)r.bytes);
+  pwrForce = PW_TX;
+  c.printf("POST /voice HTTP/1.0\r\nHost: %s\r\nX-Audio: ulaw16k\r\nX-Spec: %.2f,%d,%d\r\nContent-Type: application/octet-stream\r\nContent-Length: %u\r\nConnection: close\r\n\r\n",
+           pcHost.c_str(), specRatio, (int)specPeakHz, (int)specCentroidHz, (unsigned)r.bytes);
   size_t left = r.bytes;
   bool ok = true;
   for (int i = 0; ok && i < r.n; i++) {
@@ -1210,6 +1518,7 @@ int postVoiceOnce(Rec& r, JsonDocument& doc, String& err) {
     c.stop();
     return 0;
   }
+  pwrForce = PW_WAIT;
   String resp;
   uint32_t t0 = millis(), lastDots = 0;
   int dots = 1;
@@ -1264,8 +1573,28 @@ void restoreAfterVoice(bool musicWasPlaying) {
   }
 }
 
+// Báo cho trang Thông số kết quả lần ghi âm vừa rồi (kể cả khi bị loại, không gửi lên Groq).
+// res: 0 = đạt, 1 = quá ngắn, 2 = quá nhỏ, 3 = quá to/gió, 4 = chỉ có tiếng ồn
+void reportRecording(int peak, int ms, int res) {
+  if (WiFi.status() != WL_CONNECTED) return;
+  String url = "http://" + pcHost + ":" + String(pcPort) + "/rec?peak=" + String(peak) + "&dur=" + String(ms) + "&res=" + String(res);
+  char b[40];
+  snprintf(b, sizeof(b), "&ratio=%.2f&hz=%d&cen=%d&b=", specValid ? specRatio : 0.0f, (int)specPeakHz, (int)specCentroidHz);
+  url += b;
+  for (int i = 0; i < SPEC_BANDS; i++) url += String(specValid ? specBandPct[i] : 0) + (i < SPEC_BANDS - 1 ? "," : "");
+  HTTPClient http;
+  http.setConnectTimeout(800);
+  http.setTimeout(800);
+  if (http.begin(url)) {
+    http.GET();
+    http.end();
+  }
+}
+
 // Giữ nút TALK: ghi âm -> gửi lên máy tính (Groq nhận dạng) -> làm theo lệnh / trả lời
 void voiceSession() {
+  ecoExit();
+  lastActive = millis();
   faceBeforeVoice = face == F_LISTEN ? F_HAPPY : face;
   capBeforeVoice = caption;
   bool musicWasPlaying = playing && !paused && curPath.length() && !speaking;
@@ -1274,14 +1603,21 @@ void voiceSession() {
   releaseFaceSprites();
   drawListening();
 
+  struct PwrGuard { ~PwrGuard() { pwrForce = 255; } } pwrGuard;  // ra khỏi hàm (mọi đường) thì trả trạng thái nguồn về tự suy ra
   Rec rec;
   int peak = 0;
+  pwrForce = PW_REC;
   bool longEnough = recordWhileHeld(rec, peak);
+  pwrForce = PW_WAIT;
   Serial.printf("Ghi %.1f giay, dinh=%d, kenh=%c, heap trong %u\n", rec.bytes / (float)MIC_RATE, peak, micPick ? 'B' : 'A', ESP.getFreeHeap());
 
   String msg = "";
   if (!longEnough) msg = "Giu nut TALK lau hon va noi";
   else if (peak < MIC_MIN_PEAK) msg = "Mic nghe qua nho. Noi to hon, gan mic hon";
+  else if (peak >= MIC_CLIP_PEAK) msg = "Tieng qua lon hoac gio thoi vao mic. Noi xa mic hon";
+  else if (specValid && specRatio < SPEC_MIN_RATIO) msg = "Chi nghe thay tieng on, khong thay giong noi";
+  int recRes = !longEnough ? 1 : peak < MIC_MIN_PEAK ? 2 : peak >= MIC_CLIP_PEAK ? 3 : (specValid && specRatio < SPEC_MIN_RATIO) ? 4 : 0;
+  reportRecording(peak, (int)(rec.bytes * 1000UL / MIC_RATE), recRes);
   if (msg.length()) {
     rec.release();
     uiFace(F_QUESTION, msg);
@@ -1379,12 +1715,20 @@ bool connectWiFi(uint32_t waitMs) {
   WiFi.disconnect(true);
   delay(200);
   WiFi.mode(WIFI_STA);
+  delay(300);  // chờ bộ phát Wi-Fi khởi động xong rồi mới nối (nối ngay sau khi bật hay bị "không thấy mạng")
   WiFi.setSleep(false);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   uint32_t t0 = millis();
+  bool retried = false;
   while (WiFi.status() != WL_CONNECTED && millis() - t0 < waitMs) {
     delay(300);
     Serial.print(".");
+    if (!retried && millis() - t0 > 7000 && WiFi.status() != WL_CONNECTED) {  // 7 giây chưa vào được: ra lệnh nối lại một lần
+      retried = true;
+      WiFi.disconnect();
+      delay(100);
+      WiFi.begin(WIFI_SSID, WIFI_PASS);
+    }
   }
   if (WiFi.status() == WL_CONNECTED) {
     Serial.println("\nWiFi OK: " + WiFi.localIP().toString());
@@ -1411,22 +1755,101 @@ void scanReport() {
 // Cập nhật vạch sóng WiFi (vẽ lại thanh trên cùng nếu đổi)
 // ---------- Đo pin bằng INA219 ----------
 bool inaRead(uint8_t reg, int16_t& v) {
+  if (i2cMx) xSemaphoreTake(i2cMx, portMAX_DELAY);
+  bool ok = false;
   Wire.beginTransmission(INA_ADDR);
   Wire.write(reg);
-  if (Wire.endTransmission(false) != 0) return false;
-  if (Wire.requestFrom((int)INA_ADDR, 2) != 2) return false;
-  uint8_t hi = Wire.read(), lo = Wire.read();
-  v = (int16_t)((hi << 8) | lo);
-  return true;
+  if (Wire.endTransmission(false) == 0 && Wire.requestFrom((int)INA_ADDR, 2) == 2) {
+    uint8_t hi = Wire.read(), lo = Wire.read();
+    v = (int16_t)((hi << 8) | lo);
+    ok = true;
+  }
+  if (i2cMx) xSemaphoreGive(i2cMx);
+  return ok;
+}
+
+// ---------- Đo năng lượng theo trạng thái ----------
+// INA219 nằm trước mạch tăng áp nên đo đúng dòng pin cấp cho cả hệ thống (ESP32, màn hình, mic, loa, mạch tăng áp).
+// Task riêng lấy mẫu 100 lần/giây và cộng dồn vào "ô" của trạng thái hiện tại. Cứ 30 giây (lúc rảnh) gửi bảng tổng sang
+// máy tính (/energy) để ghi file nang_luong.csv. Số liệu cộng dồn từ lúc bật nguồn: mỗi lần thử nghiệm nên khởi động lại.
+int curPwrState() {
+  if (pwrForce != 255) return pwrForce;
+  if (speaking) return PW_SPEAK;
+  if (playing && !paused) return PW_PLAY;
+  return ecoOn ? PW_ECO : PW_IDLE;
+}
+
+// Cộng một mẫu vào ô của trạng thái s; w = trọng số (1 mẫu = 10 ms; lúc ngủ mỗi mẫu đại diện cả giây nên w = 100)
+void energyAdd(int s, int16_t rs, int bus, int w) {
+  portENTER_CRITICAL(&pwrMux);
+  PwrAcc& a = pwrAcc[s];
+  a.n += w;
+  a.sumRs += (int64_t)rs * w;
+  a.sumBus += (int64_t)bus * w;
+  if (rs > a.maxRs) a.maxRs = rs;
+  portEXIT_CRITICAL(&pwrMux);
+}
+
+void energyTask(void* arg) {
+  for (;;) {
+    int16_t rb, rs;
+    if (!pwrSleeping && inaRead(0x02, rb) && inaRead(0x01, rs)) {
+      int bus = rb >> 3;
+      float busV = bus * 0.004f;
+      if (busV > 2.5f && busV < 5.5f) energyAdd(curPwrState(), rs, bus, 1);  // bỏ số vô lý (dây lỏng)
+    }
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+}
+
+void energyReport() {
+  static uint32_t last = 0;
+  if (!inaOk || millis() - last < 30000 || (curPwrState() != PW_IDLE && curPwrState() != PW_ECO)) return;  // chỉ gửi lúc rảnh để không lẫn vào trạng thái đang đo
+  last = millis();
+  static const char* NAME[PW_COUNT] = {"IDLE", "REC", "TX", "WAIT", "SPEAK", "PLAY", "ECO", "SLEEP"};
+  PwrAcc s[PW_COUNT];
+  portENTER_CRITICAL(&pwrMux);
+  memcpy(s, pwrAcc, sizeof(s));
+  portEXIT_CRITICAL(&pwrMux);
+
+  char buf[420];
+  int len = 0;
+  for (int i = 0; i < PW_COUNT; i++) {
+    if (s[i].n < 5) continue;
+    float mA = (float)s[i].sumRs / s[i].n * 0.01f / SHUNT_OHM;
+    float maxA = s[i].maxRs * 0.01f / SHUNT_OHM;
+    float v = (float)s[i].sumBus / s[i].n * 0.004f + (float)s[i].sumRs / s[i].n * 0.00001f;  // điện áp pin = bus + shunt
+    len += snprintf(buf + len, sizeof(buf) - len, "%s%s,%lu,%.1f,%.1f,%.2f", len ? "_" : "", NAME[i], (unsigned long)s[i].n, mA, maxA, v);
+    if (len > (int)sizeof(buf) - 50) break;
+  }
+  if (!len) return;
+  Serial.printf("NANG LUONG: %s\n", buf);
+  WiFiClient c;
+  if (!connectServer(c)) return;
+  c.printf("GET /energy?d=%s HTTP/1.0\r\nHost: %s\r\nConnection: close\r\n\r\n", buf, pcHost.c_str());
+  uint32_t t0 = millis();
+  while (c.connected() && !c.available() && millis() - t0 < 800) delay(5);
+  c.stop();
 }
 
 void batteryInit() {
+  i2cMx = xSemaphoreCreateMutex();
   Wire.begin(PIN_SDA, PIN_SCL);
   Wire.setTimeOut(50);
   Wire.beginTransmission(INA_ADDR);
   inaOk = Wire.endTransmission() == 0;
   Serial.println(inaOk ? "INA219: tim thay, do pin" : "INA219: KHONG thay (khong hien phan tram pin)");
   if (PIN_CHG >= 0) pinMode(PIN_CHG, INPUT);
+  if (inaOk) {
+    // Cấu hình INA219: trung bình 128 lần chuyển đổi (68 ms mỗi kết quả), thang 32 V, +-320 mV. Dòng trung bình không đổi,
+    // nhưng lúc ngủ mỗi lần đọc là trung bình của ~68 ms vừa ngủ nên không dính xung dòng của lúc ESP32 vừa thức dậy.
+    Wire.beginTransmission(INA_ADDR);
+    Wire.write(0x00);
+    Wire.write(0x3F);
+    Wire.write(0xFF);
+    Wire.endTransmission();
+    xTaskCreatePinnedToCore(energyTask, "nangluong", 3072, NULL, 1, NULL, 0);
+  }
 }
 
 // Điện áp pin (V) -> phần trăm: bảng tra gần đúng cho pin Li-ion 18650 khi xả nhẹ
@@ -1465,6 +1888,8 @@ void batteryTick() {
   float v = busV + shuntMv / 1000.0f + (mA / 1000.0f) * BAT_RINT;  // điện áp pin lúc nghỉ (đã bù sụt áp khi có tải)
   if (busV < 2.5f || busV > 5.5f) return;                          // số vô lý (dây chưa nối tốt): bỏ qua
   vs = (vs == 0) ? v : vs + 0.1f * (v - vs);
+  telV = vs;
+  telmA = mA;
 
   bool chg = PIN_CHG >= 0 && digitalRead(PIN_CHG) == HIGH;
   int pct = batteryPercent(vs);
@@ -1483,6 +1908,82 @@ void batteryTick() {
   }
 }
 
+// ---------- Tiết kiệm điện ----------
+void ecoEnter() {
+  if (ecoOn) return;
+  WiFi.setSleep(true);  // Wi-Fi modem-sleep: tắt sóng vô tuyến giữa các gói beacon
+  setCpuFrequencyMhz(80);
+  ecoOn = true;
+  Serial.println("Che do tiet kiem: CPU 80 MHz, WiFi modem-sleep");
+}
+
+void ecoExit() {
+  if (!ecoOn) return;
+  setCpuFrequencyMhz(240);
+  WiFi.setSleep(false);
+  ecoOn = false;
+  Serial.println("Che do day du: CPU 240 MHz");
+}
+
+// Light-sleep: tắt Wi-Fi và mic, CPU dừng hẳn, cứ 1 giây thức dậy đo dòng một lần. Bấm nút thì thức dậy và nối lại Wi-Fi.
+void sleepNow() {
+  Serial.println("Vao light-sleep. Bam nut de danh thuc");
+  uiFace(F_SLEEPY, "Dang ngu. Bam nut de danh thuc");
+  delay(400);
+  while (digitalRead(PIN_TALK) == LOW || digitalRead(PIN_VOL_UP) == LOW || digitalRead(PIN_VOL_DOWN) == LOW) delay(10);  // chờ thả hết nút
+  pwrForce = PW_SLEEP;
+  pwrSleeping = true;
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+  i2s_driver_uninstall(I2S_NUM_0);  // dừng xung nhịp cấp cho mic
+  micOn = false;
+  const int btn[3] = {PIN_TALK, PIN_VOL_UP, PIN_VOL_DOWN};
+  for (int i = 0; i < 3; i++) gpio_wakeup_enable((gpio_num_t)btn[i], GPIO_INTR_LOW_LEVEL);
+  esp_sleep_enable_gpio_wakeup();
+  esp_sleep_enable_timer_wakeup(1000000ULL);
+  Serial.flush();
+  uint32_t prev = millis();
+  for (;;) {
+    esp_light_sleep_start();
+    if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO) break;
+    int16_t rb, rs;
+    if (inaOk && inaRead(0x02, rb) && inaRead(0x01, rs)) {
+      uint32_t now = millis();
+      int w = (int)((now - prev) / 10);  // số mẫu 10 ms mà lần đo này đại diện
+      if (w > 0 && (rb >> 3) * 0.004f > 2.5f) energyAdd(PW_SLEEP, rs, rb >> 3, w);
+    }
+    prev = millis();
+  }
+  for (int i = 0; i < 3; i++) gpio_wakeup_disable((gpio_num_t)btn[i]);
+  setCpuFrequencyMhz(240);
+  ecoOn = false;
+  pwrSleeping = false;
+  pwrForce = 255;
+  micInit();  // bật lại mic sớm: INMP441 cần ~3 giây để ổn định, trùng với lúc nối Wi-Fi
+  uiFace(F_BUBBLE, "Dang thuc day, noi lai WiFi...");
+  while (digitalRead(PIN_TALK) == LOW || digitalRead(PIN_VOL_UP) == LOW || digitalRead(PIN_VOL_DOWN) == LOW) delay(10);
+  for (int attempt = 0; attempt < 3 && WiFi.status() != WL_CONNECTED; attempt++) connectWiFi(14000);  // thử tối đa 3 lần
+  updateWifiInfo();
+  if (WiFi.status() == WL_CONNECTED) uiFace(F_HAPPY, "Go ten bai hat tai http://" + pcHost + ":" + String(pcPort));
+  else uiFace(F_CRY, "Chua vao duoc WiFi. Se tu thu lai");
+  lastActive = millis();
+  Serial.println("Da thuc day");
+}
+
+// Gọi mỗi vòng loop(): bận thì ở chế độ đầy đủ; rảnh lâu thì tiết kiệm; rảnh rất lâu thì ngủ
+void powerTick() {
+  uint32_t now = millis();
+  bool busy = playing || speaking || answering || (curPath.length() && paused) || pwrForce != 255 || !appReady || WiFi.status() != WL_CONNECTED ||
+              digitalRead(PIN_TALK) == LOW || digitalRead(PIN_VOL_UP) == LOW || digitalRead(PIN_VOL_DOWN) == LOW;
+  if (busy) {
+    lastActive = now;
+    ecoExit();
+    return;
+  }
+  if (!ecoOn && now - lastActive > ECO_AFTER_MS) ecoEnter();
+  if (ecoOn && now - lastActive > SLEEP_AFTER_MS) sleepNow();
+}
+
 void updateWifiInfo() {
   int bars = 0;
   if (WiFi.status() == WL_CONNECTED) {
@@ -1498,7 +1999,7 @@ void updateWifiInfo() {
 }
 
 void startApp() {
-  out = new AudioOutputI2S(1);  // I2S1
+  out = new MeterI2S(1);  // I2S1, có đo mẫu trước và sau gain (xem MeterI2S)
   out->SetPinout(PIN_BCLK, PIN_LRC, PIN_DIN);
   out->SetGain(volGain());
   updateWifiInfo();
@@ -1510,10 +2011,11 @@ void startApp() {
 void setup() {
   Serial.begin(115200);
   delay(300);
-  Serial.println("\n=== NHAC AI - ban 1/12-b: mat nghe, mic u-law ===");
+  Serial.println("\n=== NHAC AI - ban 1/12-e: FFT, tiet kiem dien ===");
   pinMode(PIN_TALK, INPUT_PULLUP);
   pinMode(PIN_VOL_UP, INPUT_PULLUP);
   pinMode(PIN_VOL_DOWN, INPUT_PULLUP);
+  xTaskCreatePinnedToCore(buttonTask, "nutbam", 2048, NULL, 1, NULL, 0);  // đọc 3 nút 1 000 lần/giây, lọc chống dội
 
   batteryInit();
   micInit();  // bật mic sớm: INMP441 cần ~3 giây mới ổn định
@@ -1543,9 +2045,11 @@ void loop() {
     return;
   }
   if (WiFi.status() != WL_CONNECTED) return;
+  powerTick();
   handleButtons();
+  energyReport();
 
-  if (millis() - lastPoll > 1500) {
+  if (millis() - lastPoll > (ecoOn ? 3000UL : 1500UL)) {
     lastPoll = millis();
     pollPC();
   }
