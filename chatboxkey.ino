@@ -992,7 +992,7 @@ void applyCommand(JsonObjectConst c) {
       curPath = "";
       showAnswer(pages, f);
       if (mode != MODE_FACE) uiFace(f, "");
-      if (startStreamSized(streamUrl(speak, 0), 600, 16384)) {
+      if (startStreamSized(streamUrl(speak, 0), 3000, 65536)) {
         speaking = true;
       } else {
         stopStream();
@@ -1192,7 +1192,7 @@ void micInit() {
   pins.data_in_num = PIN_MIC_SD;
   i2s_driver_install(I2S_NUM_0, &cfg, 0, NULL);
   i2s_set_pin(I2S_NUM_0, &pins);
-  micOn = true;  // mic chạy liên tục: sau mỗi lần bật INMP441 cần ~3 giây mới ổn định, nên không tắt nó
+  micOn = true;  // mic chạy liên tục: sau mỗi lần bật INMP441 cần ~3 giây mới ổn định, nên không tắt
 }
 
 int32_t dcInA = 0, dcOutA = 0, dcInB = 0, dcOutB = 0;  // bộ lọc loại thành phần một chiều của từng kênh
