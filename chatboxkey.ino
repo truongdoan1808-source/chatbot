@@ -865,17 +865,12 @@ void stopStream() {
 
 // bufBytes: kích thước bộ đệm. Nhạc dùng 64 KB; giọng đọc ngắn nên dùng bộ đệm nhỏ để dành RAM cho khuôn mặt
 bool startStreamSized(const String& url, uint32_t prefillMs, uint32_t bufBytes) {
+  (void)prefillMs;  // Không gọi buff->loop() trước: AudioFileSourceBuffer tự nạp đầy ở lần read() đầu tiên
   stopStream();
   Serial.println("Phat: " + url);
   file = new AudioFileSourceICYStream(url.c_str());
   buff = new AudioFileSourceBuffer(file, bufBytes);
   buff->RegisterStatusCB(onStatus, (void*)"dem");
-  // Đổ đầy bộ đệm trước khi bắt đầu giải mã, để không bị hụt dữ liệu ngay đầu bài
-  uint32_t t0 = millis();
-  while (millis() - t0 < prefillMs) {
-    buff->loop();
-    delay(10);
-  }
   mp3 = new AudioGeneratorMP3();
   mp3->RegisterStatusCB(onStatus, (void*)"mp3");
   return mp3->begin(buff, out);
@@ -2082,7 +2077,7 @@ void loop() {
   handleButtons();
   energyReport();
 
-  if (millis() - lastPoll > (ecoOn ? 3000UL : 1500UL)) {
+  if (!speaking && millis() - lastPoll > (ecoOn ? 3000UL : 1500UL)) {
     lastPoll = millis();
     pollPC();
   }
