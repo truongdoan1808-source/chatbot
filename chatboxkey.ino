@@ -992,7 +992,7 @@ void applyCommand(JsonObjectConst c) {
       curPath = "";
       showAnswer(pages, f);
       if (mode != MODE_FACE) uiFace(f, "");
-      if (startStreamSized(streamUrl(speak, 0), 3000, 65536)) {
+      if (startStreamSized(streamUrl(speak, 0), 3000, 16384)) {
         speaking = true;
       } else {
         stopStream();
