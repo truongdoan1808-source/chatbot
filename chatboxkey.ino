@@ -14,6 +14,7 @@
 #include "driver/i2s.h"
 #include "driver/gpio.h"
 #include "esp_sleep.h"
+#include "esp_system.h"
 #include "AudioFileSourceBuffer.h"
 #include "AudioFileSourceICYStream.h"
 #include "AudioGeneratorMP3.h"
@@ -108,6 +109,10 @@ const uint16_t COL_CYAN = RGB565(70, 200, 255);
 const uint16_t COL_VINYL = RGB565(14, 14, 18);
 const uint16_t COL_GREEN = RGB565(80, 220, 130);
 // ==== TYPES END ====
+
+// Công tắc để tìm nguyên nhân reset: đặt 0 để tắt phần mới thêm (1 = bật). Bình thường để cả hai là 1.
+#define BAT_DO_AMPLI 1   // đo âm thanh trước/sau gain (MeterI2S)
+#define BAT_TASK_NUT 1   // tác vụ đọc nút 1 kHz (buttonTask)
 
 TFT_eSPI tft;
 AudioFileSourceICYStream* file = nullptr;
@@ -1017,7 +1022,7 @@ void buttonTask(void*) {
   uint32_t tDown[3] = {0, 0, 0};
   for (;;) {
     for (int i = 0; i < 3; i++) {
-      bool raw = digitalRead(pins[i]) == LOW;
+      bool raw = gpio_get_level((gpio_num_t)pins[i]) == 0;  // đọc thẳng thanh ghi: nhẹ stack hơn digitalRead
       if (raw != lastRaw[i]) {  // một cạnh của tín hiệu thô
         lastRaw[i] = raw;
         same[i] = 0;
@@ -1999,7 +2004,11 @@ void updateWifiInfo() {
 }
 
 void startApp() {
+#if BAT_DO_AMPLI
   out = new MeterI2S(1);  // I2S1, có đo mẫu trước và sau gain (xem MeterI2S)
+#else
+  out = new AudioOutputI2S(1);  // bản gốc, không đo
+#endif
   out->SetPinout(PIN_BCLK, PIN_LRC, PIN_DIN);
   out->SetGain(volGain());
   updateWifiInfo();
@@ -2008,14 +2017,38 @@ void startApp() {
   Serial.println("San sang. Mo trinh duyet tren may tinh: http://localhost:" + String(pcPort) + "/");
 }
 
+// Chẩn đoán reset: in ra lý do lần khởi động này (brownout = sụt nguồn, panic = lỗi code, task_wdt = treo)
+RTC_DATA_ATTR uint32_t bootCount = 0;
+void printResetReason() {
+  esp_reset_reason_t r = esp_reset_reason();
+  const char* s = "khac";
+  switch (r) {
+    case ESP_RST_POWERON: s = "POWERON (cap nguon / bam EN)"; break;
+    case ESP_RST_EXT: s = "EXT (chan EN)"; break;
+    case ESP_RST_SW: s = "SW (ESP.restart)"; break;
+    case ESP_RST_PANIC: s = "PANIC (loi code: tran stack, con tro null, het RAM...)"; break;
+    case ESP_RST_INT_WDT: s = "INT_WDT (treo ngat)"; break;
+    case ESP_RST_TASK_WDT: s = "TASK_WDT (mot tac vu treo qua lau)"; break;
+    case ESP_RST_WDT: s = "WDT"; break;
+    case ESP_RST_DEEPSLEEP: s = "DEEPSLEEP"; break;
+    case ESP_RST_BROWNOUT: s = "BROWNOUT (SUT NGUON)"; break;
+    default: break;
+  }
+  bootCount++;
+  Serial.printf("\n>>> LY DO RESET: %s | lan khoi dong (giu qua reset mem): %u\n", s, (unsigned)bootCount);
+}
+
 void setup() {
   Serial.begin(115200);
   delay(300);
+  printResetReason();
   Serial.println("\n=== NHAC AI - ban 1/12-e: FFT, tiet kiem dien ===");
   pinMode(PIN_TALK, INPUT_PULLUP);
   pinMode(PIN_VOL_UP, INPUT_PULLUP);
   pinMode(PIN_VOL_DOWN, INPUT_PULLUP);
-  xTaskCreatePinnedToCore(buttonTask, "nutbam", 2048, NULL, 1, NULL, 0);  // đọc 3 nút 1 000 lần/giây, lọc chống dội
+#if BAT_TASK_NUT
+  xTaskCreatePinnedToCore(buttonTask, "nutbam", 4096, NULL, 1, NULL, 0);  // đọc 3 nút 1 000 lần/giây, lọc chống dội
+#endif
 
   batteryInit();
   micInit();  // bật mic sớm: INMP441 cần ~3 giây mới ổn định
@@ -2098,6 +2131,13 @@ void loop() {
   if (millis() - lastWifiCheck > 4000) {
     lastWifiCheck = millis();
     updateWifiInfo();
+  }
+  // Nhật ký sức khỏe khi đang phát: dòng cuối cùng trước lúc reset cho biết nguồn hay RAM là thủ phạm
+  static uint32_t lastHealth = 0;
+  if (mp3 && mp3->isRunning() && millis() - lastHealth > 2000) {
+    lastHealth = millis();
+    Serial.printf("[suc khoe] pin %.2f V, %.0f mA | RAM trong %u, thap nhat tung co %u, khoi lon nhat %u | vol %d\n", telV, telmA,
+                  (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(), (unsigned)ESP.getMaxAllocHeap(), volLevel);
   }
   faceTick();
 }
